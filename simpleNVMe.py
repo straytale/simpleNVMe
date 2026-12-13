@@ -18,6 +18,7 @@ their read values are not meaningful.
 """
 
 import argparse
+import errno
 import json
 import mmap
 import os
@@ -358,11 +359,45 @@ def _map_len():
     return ((0x1000 + page_size - 1) // page_size) * page_size
 
 
+def _unbind_hint(bdf):
+    """Hint shown when BAR0 access fails because a driver is bound.
+
+    Wording matches the reset path's unbind guidance. ``bdf`` is the
+    canonical device address (or the literal "<BDF>" placeholder
+    when the caller does not know it).
+    """
+    return ("the kernel nvme driver may be bound to the device "
+            "(Linux rejects sysfs resource0 access while the driver "
+            f"is bound); unbind it first: echo {bdf} > "
+            f"/sys/bus/pci/drivers/nvme/unbind")
+
+
+def _is_driver_bound_error(exc):
+    """True for the OSError errnos seen while the nvme driver is bound.
+
+    Linux refuses sysfs resource0 mmap with EINVAL and read with
+    EIO while the kernel nvme driver is bound to the device.
+    """
+    return isinstance(exc, OSError) and exc.errno in (
+        errno.EINVAL, errno.EIO)
+
+
+def _with_unbind_hint(bdf, exc):
+    """Return exc, enriched with the unbind hint when applicable."""
+    if not _is_driver_bound_error(exc) or "unbind" in str(exc):
+        return exc
+    detail = exc.strerror or str(exc)
+    return OSError(exc.errno, f"{detail}; {_unbind_hint(bdf)}")
+
+
 def dump_registers_from_fd(fd):
     """Dump and decode all readable Controller Registers from fd."""
-    with mmap.mmap(fd, _map_len(), mmap.MAP_SHARED, mmap.PROT_READ,
-                   offset=0) as mem:
-        return dump_registers(mem)
+    try:
+        with mmap.mmap(fd, _map_len(), mmap.MAP_SHARED, mmap.PROT_READ,
+                       offset=0) as mem:
+            return dump_registers(mem)
+    except OSError as exc:
+        raise _with_unbind_hint("<BDF>", exc) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -746,11 +781,16 @@ def open_bar0(bdf, writable=False):
     path = f"/sys/bus/pci/devices/{bdf}/resource0"
     flags = os.O_RDWR if writable else os.O_RDONLY
     prot = (mmap.PROT_READ | mmap.PROT_WRITE) if writable else mmap.PROT_READ
-    fd = os.open(path, flags)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _with_unbind_hint(bdf, exc) from exc
     try:
         with mmap.mmap(fd, _map_len(), mmap.MAP_SHARED, prot,
                        offset=0) as mem:
             yield mem
+    except OSError as exc:
+        raise _with_unbind_hint(bdf, exc) from exc
     finally:
         os.close(fd)
 
@@ -854,6 +894,16 @@ def _device_error_exit(bdf, exc):
     elif isinstance(exc, PermissionError):
         print(f"Error: permission denied accessing {bdf}; "
               f"try running with sudo.", file=sys.stderr)
+    elif _is_driver_bound_error(exc):
+        # EINVAL (mmap) / EIO (read) on sysfs resource0 while the
+        # kernel nvme driver is bound: point at the unbind remedy
+        # instead of leaving a bare "[Errno 22] Invalid argument".
+        if "unbind" in str(exc):
+            print(f"Error: failed to access {bdf}: {exc}",
+                  file=sys.stderr)
+        else:
+            print(f"Error: failed to access {bdf}: {exc}; "
+                  f"{_unbind_hint(bdf)}", file=sys.stderr)
     elif isinstance(exc, ValueError):
         print(f"Error: {exc}", file=sys.stderr)
     else:

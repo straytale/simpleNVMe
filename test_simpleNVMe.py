@@ -12,6 +12,7 @@ import struct
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from unittest import mock
 from pathlib import Path
 
 import simpleNVMe as nvme
@@ -568,6 +569,96 @@ class TestCliEndToEnd(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("NSSRS=0", err)
         self.assertEqual(mem.write_log, [])
+
+
+class TestDriverBoundHint(unittest.TestCase):
+    """EINVAL/EIO from resource0 access must hint at unbinding.
+
+    QEMU testing showed Linux rejects sysfs resource0 mmap with
+    EINVAL (22) and read with EIO (5) while the kernel nvme driver
+    is bound; dump/snapshot must say so (with the unbind command
+    for the actual BDF) instead of a bare "[Errno 22] ...".
+    Other errnos keep their original message.
+    """
+
+    UNBIND_CMD = ("echo 0000:04:00.0 > "
+                  "/sys/bus/pci/drivers/nvme/unbind")
+
+    def run_main_raising(self, argv, exc):
+        @contextmanager
+        def factory(bdf, writable=False):
+            raise exc
+            yield  # pragma: no cover - unreachable, keeps generator
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = nvme.main(argv, mem_factory=factory)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_dump_einval_hints_unbind(self):
+        code, _out, err = self.run_main_raising(
+            ["dump", "-s", "04:00.0"],
+            OSError(22, "Invalid argument"))
+        self.assertEqual(code, 1)
+        self.assertIn("unbind", err)
+        self.assertIn(self.UNBIND_CMD, err)
+
+    def test_snapshot_eio_hints_unbind(self):
+        code, _out, err = self.run_main_raising(
+            ["snapshot", "-s", "04:00.0"],
+            OSError(5, "Input/output error"))
+        self.assertEqual(code, 1)
+        self.assertIn("unbind", err)
+        self.assertIn(self.UNBIND_CMD, err)
+
+    def test_dump_eacces_has_no_unbind_hint(self):
+        code, _out, err = self.run_main_raising(
+            ["dump", "-s", "04:00.0"],
+            OSError(13, "Permission denied"))
+        self.assertEqual(code, 1)
+        self.assertNotIn("unbind", err)
+        self.assertIn("permission denied", err)
+        self.assertIn("sudo", err)
+
+    def test_open_bar0_mmap_einval_hints_unbind(self):
+        with mock.patch.object(nvme, "check_nvme_device",
+                               lambda bdf: None), \
+                mock.patch.object(nvme.os, "open", return_value=999), \
+                mock.patch.object(nvme.os, "close"), \
+                mock.patch.object(
+                    nvme.mmap, "mmap",
+                    side_effect=OSError(22, "Invalid argument")):
+            with self.assertRaises(OSError) as ctx:
+                with nvme.open_bar0("0000:04:00.0"):
+                    pass
+        self.assertEqual(ctx.exception.errno, 22)
+        self.assertIn("unbind", str(ctx.exception))
+        self.assertIn(self.UNBIND_CMD, str(ctx.exception))
+
+    def test_open_bar0_mmap_other_errno_unchanged(self):
+        with mock.patch.object(nvme, "check_nvme_device",
+                               lambda bdf: None), \
+                mock.patch.object(nvme.os, "open", return_value=999), \
+                mock.patch.object(nvme.os, "close"), \
+                mock.patch.object(
+                    nvme.mmap, "mmap",
+                    side_effect=OSError(13, "Permission denied")):
+            with self.assertRaises(OSError) as ctx:
+                with nvme.open_bar0("0000:04:00.0"):
+                    pass
+        self.assertEqual(ctx.exception.errno, 13)
+        self.assertNotIn("unbind", str(ctx.exception))
+
+    def test_dump_from_fd_mmap_eio_hints_unbind(self):
+        with mock.patch.object(
+                nvme.mmap, "mmap",
+                side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(OSError) as ctx:
+                nvme.dump_registers_from_fd(999)
+        self.assertEqual(ctx.exception.errno, 5)
+        self.assertIn("unbind", str(ctx.exception))
+        self.assertIn("/sys/bus/pci/drivers/nvme/unbind",
+                      str(ctx.exception))
 
 
 if __name__ == "__main__":

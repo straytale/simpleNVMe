@@ -25,7 +25,7 @@ simpleNVMe 是 Linux 上的輕量級 NVMe Controller Registers 工具，透過 s
 - Python 3.8 以上（僅標準庫：`argparse`、`contextlib`、`datetime`、`json`、`mmap`、`os`、`re`、`struct`、`sys`、`time`）
 - 權限需求：讀取 `/sys/bus/pci/devices/<BDF>/resource0` 通常需要 root／sudo
 - 硬體需求：一顆 NVMe SSD（PCI class `0x0108`）；可用 `lspci` 先查 BDF。無硬體時可跑單元測試驗證解碼邏輯（見「測試」）
-- 注意：唯讀的 `dump`／`snapshot` 可在 kernel `nvme` 驅動綁定下進行；`reset` 是寫入操作，必須先解除驅動綁定（`echo <BDF> > /sys/bus/pci/drivers/nvme/unbind`），程式在驅動綁定中預設拒絕 reset（`--force` 才覆寫），且必須確認該裝置上沒有掛載中的檔案系統
+- 注意：Linux 下唯讀的 `dump`／`snapshot` 同樣需先解除 kernel `nvme` 驅動綁定——驅動綁定時 kernel 會拒絕 sysfs `resource0` 的 mmap（EINVAL）與 read（EIO），程式會在錯誤訊息中附上 unbind 指令（`echo <BDF> > /sys/bus/pci/drivers/nvme/unbind`）；`reset` 是寫入操作，同樣必須先解除驅動綁定，程式在驅動綁定中預設拒絕 reset（`--force` 才覆寫），且必須確認該裝置上沒有掛載中的檔案系統
 
 ## 建置 / 安裝
 
@@ -270,6 +270,7 @@ Reset complete; CSTS=0x00000011 (RDY=1). Post-reset dump:
 ## 安全與限制
 
 - `dump`／`snapshot` 全程唯讀（`O_RDONLY` + `PROT_READ`），不會寫入裝置；只有 `reset` 會以可寫映射（`O_RDWR` + `PROT_READ|PROT_WRITE`）寫入 `CC` 或 `NSSR`。
+- 唯讀不代表可在驅動綁定下執行：Linux 下 kernel `nvme` 驅動綁定時會拒絕 sysfs `resource0` 的 mmap（EINVAL）與 read（EIO），`dump`／`snapshot` 執行前同樣需先解除綁定（`echo <BDF> > /sys/bus/pci/drivers/nvme/unbind`）；遇到這兩種錯誤時，程式會在錯誤訊息中附上該 unbind 指令。
 - **reset 會中斷裝置運作**：執行中的 I/O 會失敗，掛載中的檔案系統可能損毀。reset 前必須確認該裝置上沒有掛載中的檔案系統、沒有進行中的 I/O，並先解除 kernel `nvme` 驅動綁定；程式在驅動綁定中預設拒絕 reset，`--force` 覆寫此保護的風險自負。
 - reset 寫入前會印出完整步驟與警告並要求確認（`--yes` 跳過確認但不跳過警告輸出）；Subsystem Reset 在 `CAP.NSSRS=0` 時不寫入任何暫存器直接報錯。
 - Subsystem Reset 會清除 `AQA`／`ASQ`／`ACQ`：本工具只完成 reset 與 `CC.EN` 重新啟用握手，admin queue 需由 host 驅動重新設定後 I/O 才能恢復（通常重新綁定驅動即可）；reset 後的 dump 是驗證 `CSTS.RDY=1` 與狀態，不是 I/O 可用證明。
@@ -301,6 +302,7 @@ python3 -m unittest test_simpleNVMe -v
 - snapshot：schema 欄位、JSON round-trip、WO 暫存器 `raw=null`、UTC 時間戳格式
 - diff：欄位級變化（舊值→新值）、無差異、單邊缺少暫存器的報告
 - CLI 端到端（注入假 `mem_factory`）：舊用法 `-s BDF` 等同 `dump`、snapshot→改暫存器→snapshot→diff 全流程與結束碼（有差異 `1`、無差異 `0`、檔案錯誤 `2`）、snapshot 輸出到 stdout 為純 JSON、reset 未確認不寫入、`--yes` 寫入並在 reset 後 dump、Subsystem Reset 不支援時 CLI 報錯且零寫入
+- 驅動綁定錯誤提示：`resource0` 開啟／mmap 遇 EINVAL（22）或 EIO（5）時，`dump`／`snapshot` 錯誤訊息含 unbind 指令（實際 BDF）；其他 errno（如 EACCES 13）維持原訊息、不含 unbind 提示
 
 ## 授權
 
